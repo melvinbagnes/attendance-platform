@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  web:
+    name: Web tests and build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install
+        run: if [ -f package-lock.json ]; then npm ci; else npm install; fi
+      - name: Test
+        run: npm test
+      - name: Build
+        run: npm run build
+
+  compose:
+    name: Docker Compose smoke test
+    runs-on: ubuntu-latest
+    needs: web
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out the API
+        uses: actions/checkout@v4
+        with:
+          repository: melvinbagnes/multitenant-attendance-api
+          path: api
+      - name: Start the stack
+        env:
+          API_CONTEXT: ./api
+        run: docker compose up -d --build
+      - name: Smoke test
+        run: ./deploy/smoke-test.sh
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Stop
+        if: always()
+        run: docker compose down -v
+
+  kubernetes:
+    name: Kubernetes (kind) smoke test
+    runs-on: ubuntu-latest
+    needs: web
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out the API
+        uses: actions/checkout@v4
+        with:
+          repository: melvinbagnes/multitenant-attendance-api
+          path: api
+      - name: Build images
+        run: |
+          docker build -t attendance-api:ci ./api
+          docker build -t attendance-web:ci ./web
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: attendance
+      - name: Load images into the cluster
+        run: kind load docker-image attendance-api:ci attendance-web:ci --name attendance
+      - name: Deploy
+        run: |
+          kubectl apply -k deploy/k8s
+          kubectl -n attendance rollout status statefulset/db --timeout=180s
+          kubectl -n attendance rollout status deployment/api --timeout=240s
+          kubectl -n attendance rollout status deployment/web --timeout=120s
+      - name: Smoke test through the web Service
+        run: |
+          kubectl -n attendance port-forward svc/web 8081:80 &
+          sleep 5
+          ./deploy/smoke-test.sh
+      - name: Cluster state on failure
+        if: failure()
+        run: |
+          kubectl -n attendance get pods -o wide
+          kubectl -n attendance describe pods
+          kubectl -n attendance logs deployment/api --all-containers --tail=100 || true
+          kubectl -n attendance logs deployment/web --tail=100 || true
